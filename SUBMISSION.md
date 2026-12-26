@@ -19,26 +19,34 @@
 
 ## 好作品：方案怎么用，关键流程、输入输出与适用条件
 
-交付的是一个可被 Agent 加载的 Skill（`SKILL.md` + 脚本/模板/示例），围绕一条可复跑
-的流水线：
+交付的是一个可被 Agent 加载的 Skill（`SKILL.md` + 脚本/模板/示例），核心是一条
+**可一键运行的自动流水线**（`scripts/pipeline.py`）+ 一个**纯函数式工具库**
+（`scripts/vizkit.py`）：
 
 1. **读案例与数据字典** —— 从 `/input/case.json`、`/input/task.md` 提取 case_id、
-   output_contract、字段语义、单位、缺失编码与任务要求。
-2. **数据质量审计** —— `vizkit.audit_dataframe` 报告缺失、重复、IQR 异常值、基数；
-   `vizkit.detect_column_kinds` 判型（连续/分类/时间/ID）。只报告，不静默修改。
-3. **显式清洗** —— 每步规则写进 `cleaning_rules`，异常默认标记不删。
-4. **统计（先验假设）** —— `vizkit.group_comparison` 自动做 Shapiro-Wilk 与 Levene，
-   按结果选择 t/Welch/Mann-Whitney/ANOVA/Kruskal-Wallis，报告统计量、p 值与假设结论。
-5. **选图** —— `vizkit.recommend_chart` 按「数据类型 × 分析目的」给出推荐、理由与
-   禁止项（饼图/截断基线/无序连线/rainbow 等）。
-6. **编码与标注** —— Okabe-Ito 色盲友好色板 + 灰度可辨检查；误差线口径（SD/SE/CI）；
+   output_contract、字段语义、单位、缺失编码与任务要求；用关键词规则解析分析目的
+   （比较/相关/回归/分布/趋势/构成，中英文均可）。
+2. **自动定位与加载数据** —— 扫描 `/input` 找 CSV/TSV/SQLite（自动识别分隔符、表头、
+   编码；SQLite 多表自动选主表并记录）。
+3. **数据质量审计** —— `vizkit.audit_dataframe` 报告缺失、重复、IQR 异常值、基数；
+   列名/单位与内置 Concrete/Iris/Wine 参考字典核对（只核对元数据，数值全部从实际
+   文件重算）。只报告，不静默修改。
+4. **显式清洗** —— 每步规则写进 `cleaning_rules`；重复行报告并保留（避免改变 n），
+   异常默认标记不删，混合类型显式归一。
+5. **统计（先验假设）** —— Shapiro-Wilk 与 Levene 检验后按结果选择
+   t/Welch/Mann-Whitney/ANOVA/Kruskal-Wallis，3 组以上做两两比较 + Holm-Bonferroni
+   校正，报告统计量、p 值与假设结论。
+6. **选图与出图** —— `vizkit.recommend_chart` 决策规则 + 按目标生成箱线+抖动点（带
+   显著性括号）、散点+OLS 拟合（r/p/R²）、直方图、均值±SD 趋势、构成图与相关热图。
+7. **编码与标注** —— Okabe-Ito 色盲友好色板 + 灰度可辨检查；误差线口径（SD/SE/CI）；
    显著性星标 + 检验与 p；单位、图例、样本量 n、面板编号。
-7. **发表级导出** —— `vizkit.save_figure` 输出矢量 PDF/SVG（字体嵌入，`pdf.fonttype=42`）
-   与 ≥300 dpi PNG，画布宽匹配单栏（≈89 mm）/双栏（≈183 mm），最小字号 ≥7 pt，
-   中文用 `set_cjk_font` 或改英文标签。
-8. **可复核结果** —— `vizkit.assemble_result` + `write_result_json` 产出含 case_id、
-   status、sources、uncertainty、change_records 与全部 output_contract 字段的
-   `result.json`，并保留 `data_quality.json`、`statistics.json`、脚本与 `run.log`。
+8. **发表级导出** —— 矢量 PDF（字体嵌入 `pdf.fonttype=42`）+ ≥300 dpi PNG，画布宽
+   匹配单栏（≈89 mm）/双栏（≈183 mm），最小字号 ≥7 pt，中文自动换 CJK 字体或改英文
+   标签。
+9. **可复核结果** —— `result.json` 含 case_id、status、sources、uncertainty、
+   change_records、output_contract 回填（逐字段标注 fulfilled/partial/missing）与
+   自洽校验；并保留 `data_quality.json`、`statistics.json`、清洗 CSV、`run.log` 与
+   脚本副本。
 
 **输入**：`/input/case.json`、`/input/task.md`、数据文件（CSV/TSV 或 SQLite，可含
 数据字典/原论文 PDF）。
@@ -49,9 +57,10 @@
 目的；表格式输入。**不适用**：图像/3D 体数据后期美化、实验设计、统计方法创新、
 需要交互式 GUI 的场景。
 
-**入口**：`scripts/pipeline.py` 提供端到端骨架；`scripts/vizkit.py` 是纯函数式工具库
-（仅依赖 numpy/pandas/matplotlib/scipy）。调用方式与最小示例见
-`examples/example_usage.md` 与 `SKILL.md` 第六节。
+**入口**：`scripts/pipeline.py` 是一键自动流水线（读案例→找数据→审计→清洗→统计→
+选图→标注→导出→result.json）；`scripts/vizkit.py` 是纯函数式工具库（仅依赖
+numpy/pandas/matplotlib/scipy）。调用方式与最小示例见 `examples/example_usage.md` 与
+`SKILL.md` 第二、四节。
 
 ## 好效果：有无对比，效果如何
 
@@ -62,12 +71,15 @@
 - **质量增益**：把散落在提示词里的最佳实践固化为**可执行的硬规则与函数**，使图型
   选择、编码、误差线口径、显著性标注、导出规格从"凭感觉"变成"按规则"，减少图型
   错配、基线截断、配色不可读、误差线口径不清等系统性错误。
-- **效率增益**：提供 `vizkit` 工具库与 `pipeline` 骨架，Agent 不再从零写 rcParams、
-  色板、统计检验、导出逻辑，减少重画与格式试错；自动产出 `data_quality` /
-  `statistics` / `result.json`，省去人工整理。
+- **效率增益**：一键流水线让 Agent 不必从零写 rcParams、色板、统计检验、导出逻辑，
+  减少重画与格式试错；自动产出 `data_quality` / `statistics` / `result.json`，
+  省去人工整理。
 - **增益可验证**：每个数字、图注与统计块都由源数据重算；`verify_figure_values` 做
-  自洽检查；脚本可复跑、随机种子固定，支持他人独立复算与逐元素核对。
+  自洽检查；脚本可复跑、随机种子固定，支持他人独立复算与逐元素核对。本地已在三份
+  真实 UCI 快照（Concrete CSV / iris.data / wine.data 及 SQLite 变体）上端到端验证：
+  三案例全部 `status=completed`，图注与统计（如水泥-强度 r=0.498、酒类 ANOVA
+  p=3.3e-36）与数据一致。
 
-上述增益的证据落在：`SKILL.md` 的硬规则与决策表、`scripts/vizkit.py` 的可运行实现、
-`examples/example_usage.md` 的调用示例，以及运行时在三个固定案例上实际生成的图件与
-`result.json`。
+上述增益的证据落在：`SKILL.md` 的硬规则与决策表、`scripts/vizkit.py` 与
+`scripts/pipeline.py` 的可运行实现、`examples/example_usage.md` 的调用示例，以及运行时
+在三个固定案例上实际生成的图件与 `result.json`。

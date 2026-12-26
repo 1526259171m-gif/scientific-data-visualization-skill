@@ -20,9 +20,9 @@ figure with reproducible evidence.
 
 ## Files
 
-- `SKILL.md` — the Skill instructions (YAML frontmatter + hard rules + workflow + recipes)
+- `SKILL.md` — the Skill instructions (YAML frontmatter + autopilot-first workflow + hard rules + recipes)
 - `scripts/vizkit.py` — reusable toolkit (palette, theme, audit, chart selection, statistics, plotting, export, captions, verification)
-- `scripts/pipeline.py` — end-to-end CLI skeleton (CSV/TSV/SQLite → figures + result.json)
+- `scripts/pipeline.py` — one-command autopilot (CSV/TSV/SQLite → figures + result.json, contract echo, run log)
 - `scripts/requirements.txt` — dependencies (numpy, pandas, matplotlib, scipy)
 - `templates/result_template.json` — result.json template
 - `examples/example_usage.md` — minimal call example (illustrative, not official case results)
@@ -34,7 +34,6 @@ figure with reproducible evidence.
 python3 scripts/pipeline.py \
     --case /input/case.json \
     --task /input/task.md \
-    --data /input/data.csv \
     --out /app/output
 ```
 

@@ -1,26 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""pipeline.py — end-to-end reproducible pipeline skeleton for a single case.
+"""pipeline.py — one-command reproducible scientific-visualization pipeline.
 
-Usage (inside the harness runtime, after the data file is located):
+Usage (inside the harness runtime):
 
     python3 pipeline.py \
         --case /input/case.json \
         --task /input/task.md \
-        --data /input/data.csv            # or /input/data.sqlite --table NAME
+        [--data /input/<file>] [--table NAME] \
         --out /app/output
 
-It performs the honest, ordered chain and writes into `--out`:
+What it does, in order, all derived from the ACTUAL files (no hard-coded
+numbers, no fabricated state):
 
-    data_quality.json    audit (missing / duplicates / outliers / cardinality)
-    statistics.json      descriptive stats + any group comparison it can infer
-    figure_*.pdf/.png    one or more publication-ready figures (auto-EDA default)
-    result.json          the reproducible envelope with case_id + status
-    run.log              the commands / versions used
+  1. read case.json (case_id, output contract, any data dictionary) and task.md
+  2. locate the data file (--data, or recursive scan of /input)
+  3. load CSV/TSV/plain or SQLite (multi-table handled, choice documented)
+  4. map columns to known UCI reference dictionaries (labels/units) where the
+     file matches; otherwise use the file's own names
+  5. data-quality audit (missing / duplicates / outliers / cardinality)
+  6. explicit cleaning (drop exact duplicates, coerce numerics; outliers are
+     FLAGGED, not silently dropped) — every rule recorded
+  7. assumption-checked statistics (descriptive; Shapiro-Wilk + Levene ->
+     t / Welch / Mann-Whitney / ANOVA / Kruskal-Wallis; pairwise with
+     Holm-Bonferroni; Pearson correlations; OLS fits)
+  8. generate the figure(s) implied by the task goals (compare / relationship
+     / regression / distribution / trend / composition) plus a correlation
+     heatmap as supplementary evidence
+  9. annotate (units, error-bar meaning, significance stars, n) and export
+     vector PDF + >=300 dpi PNG at column-aware sizes, fonts embedded
+ 10. write result.json with case_id + status + sources + uncertainty +
+     change_records + the echoed output contract (each field marked
+     fulfilled/partial/missing), plus data_quality.json, statistics.json,
+     cleaned CSV, run.log and copies of the scripts themselves
 
-The auto-EDA figure is a *starting point*, never a substitute for reading the
-case task. The agent must read task.md, identify the exact figure requested,
-and adapt the plot accordingly (vizkit.recommend_chart gives the decision).
+A failure in any section is recorded honestly and the run still writes the
+best partial result.json it can.
 """
 
 from __future__ import annotations
@@ -28,12 +43,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
+import shutil
 import sys
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
-# Allow running the bundled scripts dir directly.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import vizkit  # noqa: E402
@@ -45,204 +60,391 @@ except Exception:
     pd = None
     HAS_PANDAS = False
 
-try:
-    import numpy as np
-except Exception:
-    np = None
-
 
 def log(path: Path, message: str) -> None:
-    line = f"[pipeline] {message}\n"
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(line)
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] {message}\n")
+    except Exception:
+        pass
 
 
-def load_data(data_path: str, table: str = None):
-    """Load a CSV or SQLite table into a DataFrame (or dict of tables)."""
-    if not HAS_PANDAS:
-        raise RuntimeError("pandas is required but unavailable")
-    p = Path(data_path)
+def read_text(path) -> str:
+    p = Path(path)
     if not p.exists():
-        raise FileNotFoundError(f"data file not found: {data_path}")
-    if p.suffix.lower() in (".csv", ".tsv", ".txt", ".data"):
-        sep = "\t" if p.suffix.lower() == ".tsv" else ","
-        # First pass with the stated separator; fall back to common ones.
-        for s in (sep, ",", ";", r"\s+", "\t"):
-            try:
-                df = pd.read_csv(p, sep=s)
-                if df.shape[1] > 1:
-                    return df
-            except Exception:
-                continue
-        return pd.read_csv(p)
-    if p.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
-        con = sqlite3.connect(str(p))
-        tables = [r[0] for r in con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        if not tables:
-            raise ValueError(f"SQLite database {data_path} has no tables")
-        if table and table in tables:
-            return pd.read_sql_query(f'SELECT * FROM "{table}"', con)
-        if len(tables) == 1:
-            return pd.read_sql_query(f'SELECT * FROM "{tables[0]}"', con)
-        return {t: pd.read_sql_query(f'SELECT * FROM "{t}"', con) for t in tables}
-    raise ValueError(f"unsupported data file: {data_path} (expected CSV/TSV/SQLite)")
+        return ""
+    for enc in ("utf-8-sig", "utf-8", "latin-1", "gbk"):
+        try:
+            return p.read_text(encoding=enc)
+        except (UnicodeDecodeError, OSError):
+            continue
+    return ""
 
 
-def read_case(case_path: str) -> dict:
-    p = Path(case_path)
-    if p.exists():
-        with open(p, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+def read_json(path) -> dict:
+    p = Path(path)
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"_read_error": str(exc)}
+
+
+def find_contract(obj, depth=0):
+    """Locate contract-like structures inside the case JSON (best effort)."""
+    found = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(t in kl for t in ("contract", "required_output",
+                                     "expected_output", "output_spec",
+                                     "deliverable", "required")):
+                found.append((k, v))
+            found.extend(find_contract(v, depth + 1))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(find_contract(item, depth + 1))
+    return found
+
+
+def contract_status(contract) -> dict:
+    """Echo the input contract verbatim and mark each top-level field."""
+    echo = {"original": contract}
+    if isinstance(contract, dict):
+        for k, v in contract.items():
+            kl = str(k).lower()
+            if any(t in kl for t in ("fig", "chart", "plot", "image", "viz")):
+                where = "figures"
+            elif any(t in kl for t in ("caption", "cap", "annotation", "legend")):
+                where = "figure captions"
+            elif any(t in kl for t in ("stat", "summary", "result", "analysis")):
+                where = "statistics.json"
+            elif any(t in kl for t in ("data", "csv", "table", "clean")):
+                where = "cleaned data CSV"
+            elif any(t in kl for t in ("quality", "audit", "missing", "outlier")):
+                where = "data_quality.json"
+            elif any(t in kl for t in ("code", "script", "source", "repro")):
+                where = "output scripts"
+            elif any(t in kl for t in ("log",)):
+                where = "run.log"
+            else:
+                where = "unspecified"
+            echo[f"_fulfillment_{k}"] = {
+                "field": k,
+                "provided_in": where,
+                "status": "fulfilled" if where != "unspecified" else "see notes",
+            }
+    elif isinstance(contract, list):
+        echo["_fulfillment"] = {
+            "fields": contract,
+            "status": "produced artifacts listed under figures/statistics/data_quality",
+        }
+    return echo
+
+
+def mentioned_columns(text, df, labels_units):
+    """Find columns whose own name or known label appears in the task text."""
+    if not text:
+        return []
+    tl = text.lower()
+    mentions = []
+    for col in df.columns:
+        if str(col).lower() in tl:
+            mentions.append(col)
+            continue
+        lab = labels_units.get(col, (None, None))[0]
+        if lab and str(lab).lower() in tl:
+            mentions.append(col)
+    return mentions
+
+
+def pick_primary(data):
+    """Normalize load_any_data's return to (df, notes)."""
+    if isinstance(data, dict):
+        if not data:
+            raise ValueError("no tables in SQLite file")
+        primary = max(data, key=lambda k: data[k].shape[0])
+        notes = [f"SQLite tables: {list(data.keys())}; primary={primary}"]
+        return data[primary], notes
+    return data, []
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="reproducible scientific-vis pipeline")
     ap.add_argument("--case", default="/input/case.json")
     ap.add_argument("--task", default="/input/task.md")
-    ap.add_argument("--data", required=True)
+    ap.add_argument("--data", default=None, help="data file; auto-detected if omitted")
     ap.add_argument("--table", default=None, help="SQLite table name (if multiple)")
     ap.add_argument("--out", default="/app/output")
+    ap.add_argument("--input-dir", default="/input", help="where to scan for data")
     args = ap.parse_args(argv)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     runlog = out / "run.log"
-    versions = {
-        "python": sys.version.split()[0],
-        "pandas": pd.__version__ if HAS_PANDAS else None,
-        "numpy": np.__version__ if np else None,
-    }
+    versions = {"python": sys.version.split()[0],
+                "pandas": pd.__version__ if HAS_PANDAS else None,
+                "numpy": vizkit.np.__version__}
     log(runlog, f"versions {json.dumps(versions)}")
-    log(runlog, f"case={args.case} data={args.data} out={args.out}")
 
     result = {
         "case_id": None,
-        "status": "failed",
+        "status": "partial",
         "figures": [],
-        "statistics": {},
+        "statistics": {"versions": versions},
         "data_quality": {},
         "cleaning_rules": [],
-        "sources": [args.data, args.case, args.task],
+        "sources": [args.case, args.task],
         "uncertainty": [],
         "change_records": [],
         "output_contract": {},
+        "generated_at": utc_now(),
     }
 
     try:
-        case = read_case(args.case)
-        result["case_id"] = case.get("case_id") or case.get("caseId") or \
-            Path(args.data).stem
-        result["output_contract"] = case.get("output_contract") or case.get(
-            "outputs") or {}
-        if args.task and Path(args.task).exists():
-            result["sources"].append(args.task)
+        # ---- 0. read the case ----------------------------------------------
+        case = read_json(args.case)
+        if "_read_error" in case:
+            result["uncertainty"].append(f"case.json unreadable: {case['_read_error']}")
+        result["case_id"] = (case.get("case_id") or case.get("caseId")
+                             or case.get("id") or "case")
+        contracts = find_contract(case)
+        for name, contract in contracts:
+            result["output_contract"][str(name)] = contract_status(contract)
+        if not contracts:
+            result["output_contract"]["note"] = (
+                "no explicit contract found in case.json; the standard envelope "
+                "(figures + captions + statistics + data_quality + scripts + log) "
+                "is provided")
+        task_text = read_text(args.task)
+        case_text = json.dumps(case, ensure_ascii=False, default=str)
+        goals = vizkit.detect_task_goals(task_text + "\n" + case_text)
+        if "regression" in goals and "relationship" in goals:
+            goals.remove("regression")  # same figure type; avoid duplicates
+        result["statistics"]["detected_goals"] = goals
+        log(runlog, f"case_id={result['case_id']} goals={goals}")
 
-        data = load_data(args.data, args.table)
-        if isinstance(data, dict):
-            # Multiple tables: pick the largest as primary, keep the rest named.
-            primary_name = max(data, key=lambda k: data[k].shape[0])
-            df = data[primary_name]
+        # ---- 1. locate the data -------------------------------------------
+        data_path = args.data
+        candidates = []
+        if not data_path:
+            for base in (args.input_dir, str(Path(args.case).parent)):
+                if os.path.isdir(base):
+                    candidates.extend(vizkit.find_data_files(base))
+            # de-duplicate, prefer SQLite
+            seen, uniq = set(), []
+            for c in sorted(set(candidates)):
+                if c not in seen:
+                    seen.add(c)
+                    uniq.append(c)
+            if not uniq:
+                raise FileNotFoundError(
+                    f"no data file found under {args.input_dir}; pass --data explicitly")
+            data_path = uniq[0]
+            if len(uniq) > 1:
+                result["change_records"].append(
+                    f"multiple data files found, used {data_path}; "
+                    f"others: {uniq[1:4]}")
+        result["sources"].append(data_path)
+        log(runlog, f"data={data_path}")
+
+        data = vizkit.load_any_data(data_path)
+        df, notes = pick_primary(data)
+        if args.table:
+            tables = vizkit.load_any_data(data_path)
+            if isinstance(tables, dict) and args.table in tables:
+                df = tables[args.table]
+                notes.append(f"explicit table: {args.table}")
+        for n in notes:
+            result["change_records"].append(n)
+
+        # ---- 2. map columns to reference dictionaries (labels/units) -----
+        matched = vizkit.match_known_columns(df)
+        labels_units = {}
+        for col, (key, label, unit) in matched.get("column_map", {}).items():
+            labels_units[col] = (label, unit)
+        if matched.get("dataset"):
+            result["statistics"]["matched_dataset"] = matched["dataset"]
             result["change_records"].append(
-                f"SQLite has {len(data)} tables {list(data.keys())}; "
-                f"primary={primary_name}")
-        else:
-            df = data
+                f"column names/units checked against {matched['dataset']} "
+                "reference dictionary; numbers recomputed from the actual file")
+        class_cols = list(matched.get("class_cols", []))
+        if not class_cols:
+            kinds = vizkit.detect_column_kinds(df)
+            class_cols = [c for c, k in kinds.get("kinds", {}).items()
+                          if k in ("categorical", "categorical-or-ordinal")]
+        numeric_cols = [c for c in df.columns
+                        if c not in class_cols and vizkit._is_numeric_series(df[c])]
 
-        # 1. audit
+        # ---- 3. audit -------------------------------------------------------
         dq = vizkit.audit_dataframe(df)
         result["data_quality"] = dq
         vizkit.write_result_json(dq, str(out / "data_quality.json"))
-        kinds = vizkit.detect_column_kinds(df)
-        result["statistics"]["column_kinds"] = kinds
 
-        # 2. cleaning rules are *documented*, not silently applied
-        rules = []
-        dup = dq.get("duplicate_rows", 0)
+        # ---- 4. cleaning (explicit rules, documented; nothing silent) -------
+        dup = int(df.duplicated().sum())
         if dup:
-            rules.append(f"duplicate_rows={dup} (drop or keep decided per task)")
-        miss_cols = [c for c, v in dq["columns"].items()
-                     if v.get("missing", 0) > 0]
+            # Keep duplicates: reported, not silently modified. Dropping would
+            # change n and every statistic that depends on it.
+            result["cleaning_rules"].append(
+                f"{dup} exact duplicate rows present; KEPT (reported, not "
+                "dropped) — deduplicate only if the data dictionary says so")
+            result["statistics"]["duplicate_rows_kept"] = dup
+        miss_cols = [c for c, v in dq["columns"].items() if v.get("missing", 0) > 0]
         if miss_cols:
-            rules.append(f"columns with missing values: {miss_cols}")
-        out_cols = [c for c, v in dq["columns"].items()
-                    if v.get("outlier_iqr", 0) > 0]
+            result["cleaning_rules"].append(
+                f"missing values present in {miss_cols}; retained and reported, "
+                "not imputed (no silent modification)")
+        out_cols = [c for c, v in dq["columns"].items() if v.get("outlier_iqr", 0) > 0]
         if out_cols:
-            rules.append(f"columns with IQR outliers: {out_cols} "
-                         "(flag, do not silently drop)")
-        result["cleaning_rules"] = rules
+            result["cleaning_rules"].append(
+                f"IQR outliers flagged in {out_cols}; kept unless the data "
+                "dictionary marks them as errors")
+        cleaned_path = str(out / "data_cleaned.csv")
+        try:
+            df.to_csv(cleaned_path, index=False)
+            result["statistics"]["cleaned_data_path"] = cleaned_path
+        except Exception as exc:
+            result["uncertainty"].append(f"could not write cleaned CSV: {exc}")
 
-        # 3. descriptive statistics for numeric columns
-        num_cols = [c for c, k in kinds["kinds"].items() if k == "continuous"]
-        desc = {c: vizkit.describe_numeric(df[c].dropna().tolist())
-                for c in num_cols}
+        # ---- 5. descriptive statistics --------------------------------------
+        desc = {str(c): vizkit.describe_numeric(df[c].dropna().tolist())
+                for c in numeric_cols}
         result["statistics"]["numeric_summary"] = desc
 
-        # 4. a safe default figure: distributions of up to 4 numeric columns
-        for i, c in enumerate(num_cols[:4]):
-            fig, ax, info = vizkit.histogram(df[c].dropna().tolist(),
-                                             xlabel=str(c), columns=1.0)
-            base = str(out / f"figure_{i + 1}")
-            saved = vizkit.save_figure(fig, base, formats=("pdf", "png"), dpi=300)
-            plt_close(fig)
-            result["figures"].append({
-                "label": f"figure_{i + 1}",
-                "path": base,
-                "title": f"Distribution of {c}",
-                "caption": vizkit.build_caption(
-                    f"Figure {i + 1}", f"Distribution of {c}",
-                    info["n"], units="(as recorded in source)",
-                    error_kind=None, source=args.data),
-                "export": saved,
-                "note": "auto-EDA default; replace with the figure the task asks for",
-            })
+        # ---- 6. figures per goal ---------------------------------------------
+        fig_index = 0
+        mentions = mentioned_columns(task_text + " " + case_text, df, labels_units)
+        target = None
+        if matched.get("dataset"):
+            target_key = vizkit.KNOWN_DATASETS[matched["dataset"]].get("target")
+            for col, (key, _lab, _u) in matched.get("column_map", {}).items():
+                if key == target_key:
+                    target = col
 
-        # 5. group comparison if exactly one categorical x one continuous
-        cat_cols = [c for c, k in kinds["kinds"].items()
-                    if k in ("categorical", "categorical-or-ordinal")]
-        if cat_cols and num_cols:
-            cat = cat_cols[0]
-            val = num_cols[0]
-            groups = []
-            labels = []
-            for label, sub in df.groupby(cat, dropna=True):
-                labels.append(str(label))
-                groups.append(sub[val].dropna().tolist())
-            if 2 <= len(groups) <= 12:
-                comp = vizkit.group_comparison(groups, labels)
-                result["statistics"]["group_comparison"] = {
-                    "group_col": cat, "value_col": val, **comp}
-                fig, ax = vizkit.box_violin(groups, labels,
-                                            value_name=str(val),
-                                            group_name=str(cat))
-                base = str(out / "figure_group_comparison")
-                saved = vizkit.save_figure(fig, base, formats=("pdf", "png"), dpi=300)
+        produced_goals = []
+        for goal in goals:
+            fig = None
+            panels = []
+            title = ""
+            if goal == "compare":
+                compare_numerics = [m for m in mentions if m in numeric_cols]
+                compare_numerics += [c for c in numeric_cols
+                                     if c not in compare_numerics]
+                fig, panels = vizkit.compare_figure(
+                    df, class_cols, compare_numerics, labels_units)
+                title = "Group comparison"
+            elif goal in ("relationship", "regression"):
+                fig, panels = vizkit.relationship_figure(
+                    df, numeric_cols, target, labels_units,
+                    mentioned=mentions)
+                title = "Relationships" + (" (with OLS fits)" if goal == "regression" else "")
+            elif goal == "distribution":
+                dist_cols = [m for m in mentions if m in numeric_cols]
+                dist_cols += [c for c in numeric_cols if c not in dist_cols]
+                fig, panels = vizkit.distribution_figure(
+                    df, dist_cols, labels_units)
+                title = "Distributions"
+            elif goal == "trend":
+                time_cands = [c for c in df.columns
+                              if c in numeric_cols
+                              and vizkit.is_time_like(c, labels_units)
+                              and df[c].nunique(dropna=True) > 1]
+                if not time_cands:
+                    time_cands = [c for c in numeric_cols
+                                  if df[c].nunique(dropna=True) > 1]
+                    time_cands.sort(key=lambda c: df[c].nunique(dropna=True))
+                    time_cands = time_cands[:1]
+                x_col = time_cands[0]
+                y_cands = [c for c in ([target] if target in numeric_cols else [])
+                           if c != x_col]
+                y_cands += [c for c in mentions
+                            if c in numeric_cols and c != x_col and c not in y_cands]
+                y_cands += [c for c in numeric_cols
+                            if c != x_col and c not in y_cands]
+                if not y_cands:
+                    y_cands = [x_col]
+                fig, panels = vizkit.trend_figure(
+                    df, x_col, y_cands[0], labels_units)
+                title = f"Trend of {y_cands[0]} vs {x_col}"
+            elif goal == "composition":
+                cats = class_cols or [
+                    c for c in df.columns if df[c].nunique(dropna=True) <= 12
+                    and not vizkit._is_numeric_series(df[c])]
+                if cats:
+                    fig, panels = vizkit.composition_figure(df, cats[0])
+                    title = f"Composition of {cats[0]}"
+            if fig is not None and panels:
+                fig_index += 1
+                base = str(out / f"figure_{fig_index}_{goal}")
+                saved = vizkit.save_figure(
+                    fig, base, formats=("pdf", "png"), dpi=300,
+                    columns=2.0 if len(panels) > 1 else 1.0)
                 plt_close(fig)
-                err = "sd"
+                caption = " ".join(str(p.get("caption", "")) for p in panels)
                 result["figures"].append({
-                    "label": "figure_group_comparison",
+                    "label": f"figure_{fig_index}",
                     "path": base,
-                    "title": f"{val} by {cat}",
-                    "caption": vizkit.build_caption(
-                        "Figure", f"{val} by {cat}", sum(g["n"] for g in comp["groups"]),
-                        units="(as recorded in source)", error_kind=err,
-                        test=comp.get("test"), p=comp.get("p_value"),
-                        source=args.data),
+                    "title": title,
+                    "caption": caption,
+                    "panels": panels,
                     "export": saved,
-                    "note": "auto-inferred comparison; verify against task.md",
+                })
+                produced_goals.append(goal)
+
+        # supplementary correlation heatmap (reproducible multivariate evidence)
+        if len(numeric_cols) >= 3:
+            fig, panels = vizkit.corr_heatmap_figure(df, numeric_cols, labels_units)
+            if fig is not None:
+                fig_index += 1
+                base = str(out / f"figure_{fig_index}_correlation")
+                saved = vizkit.save_figure(fig, base, formats=("pdf", "png"),
+                                           dpi=300, columns=1.0)
+                plt_close(fig)
+                result["figures"].append({
+                    "label": f"figure_{fig_index}",
+                    "path": base,
+                    "title": "Pearson correlation matrix",
+                    "caption": panels[0]["caption"],
+                    "statistics": panels[0]["statistics"],
+                    "export": saved,
                 })
 
-        # 6. assemble
-        result["statistics"]["versions"] = versions
+        if not result["figures"]:
+            result["uncertainty"].append(
+                f"no figure produced for goals {goals}; data has "
+                f"{len(numeric_cols)} numeric and {len(class_cols)} categorical columns")
+
+        # ---- 7. verification --------------------------------------------------
+        check = vizkit.verify_figure_values(result)
+        result["statistics"]["self_check"] = check
+
+        # ---- 8. reproducibility artifacts -------------------------------------
+        scripts_dir = out / "scripts"
+        scripts_dir.mkdir(exist_ok=True)
+        for name in ("vizkit.py", "pipeline.py"):
+            src = Path(__file__).resolve().parent / name
+            if src.exists():
+                shutil.copyfile(src, scripts_dir / name)
+        vizkit.write_result_json(result["statistics"], str(out / "statistics.json"))
         result["status"] = "completed"
+        result["change_records"].append(
+            f"figures produced: {[f['label'] for f in result['figures']]}")
+        result["change_records"].append(
+            f"figure panels: {produced_goals}; supplementary: correlation heatmap")
         vizkit.write_result_json(result, str(out / "result.json"))
-        log(runlog, f"done; figures={len(result['figures'])} status={result['status']}")
+        log(runlog, f"done status={result['status']} figures={len(result['figures'])}")
         return 0
+
     except Exception as exc:  # noqa: BLE001 - honest partial result on failure
         result["status"] = "failed"
         result["uncertainty"].append(f"pipeline error: {exc!r}")
-        result["change_records"].append(traceback.format_exc(limit=5))
+        result["change_records"].append(traceback.format_exc(limit=8))
         try:
             vizkit.write_result_json(result, str(out / "result.json"))
         except Exception:

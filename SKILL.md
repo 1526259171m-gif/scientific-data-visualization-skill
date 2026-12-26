@@ -29,12 +29,36 @@ description: >
 - 必须产出 `/app/output/result.json`：包含 `case_id` 与输入 `output_contract` 要求的
   全部字段，以及诚实的状态（status）、来源（sources）、不确定性（uncertainty）、
   变更记录（change_records）。
-- 可复用脚本在 `/skills/weekly-skill/scripts/`（`vizkit.py`、`pipeline.py`、
-  `requirements.txt`）；`/skills/weekly-skill/templates/result_template.json` 是
-  result.json 模板。先把脚本复制到工作目录再使用：
-  `mkdir -p /app/work && cp /skills/weekly-skill/scripts/*.py /app/work/`
+- 可复用脚本随本 Skill 提供（`vizkit.py`、`pipeline.py`、`requirements.txt`）。安装
+  位置通常是 `/skills/weekly-skill/scripts/`，也保留在 `/app/submission/scripts/`。
+  先用下面命令定位并复制到工作目录（两条路径任一命中即可）：
 
-## 二、硬规则（不可违反）
+```bash
+SD=$(find /skills /app -name vizkit.py -not -path '*/__pycache__/*' 2>/dev/null | head -1 | xargs dirname)
+echo "scripts at: $SD"
+mkdir -p /app/work && cp "$SD"/*.py /app/work/
+```
+
+## 二、首选执行路径：先跑端到端自动入口（autopilot），再按任务补强
+
+`pipeline.py` 是**一键入口**，能自动完成第 0–10 步全部工作：
+
+```bash
+python3 /app/work/pipeline.py --case /input/case.json --task /input/task.md \
+    --out /app/output
+```
+
+（不传 `--data` 时它会自动扫描 `/input` 找 CSV/TSV/SQLite；SQLite 多表自动选主表并
+记录。）它按 `task.md` 关键词解析分析目的（比较/相关/回归/分布/趋势/构成），生成对应
+图件 + 相关系数热图补充证据，导出 PDF/PNG(≥300dpi)，并写好 `result.json`、
+`data_quality.json`、`statistics.json`、`data_cleaned.csv`、`run.log` 与脚本副本。
+
+跑完后**必须复核**：读 `result.json` 与图注，确认与 `task.md` 要求一致；若任务要求了
+自动流程没覆盖的图（例如特定的分组柱状图、特定两列的组合），再用下方配方手动补图，
+并把新图并入 `result.json` 的 `figures`。**不要跳过自动入口自己从零写代码**——它把
+清洗、假设检验、选图、标注、导出、契约回填一次性做对，人工只做增量。
+
+## 三、硬规则（不可违反）
 
 1. **先读数据字典、字段语义与约束，再动数据。** 单位、缺失编码（如 -999/NA）、
    分类含义必须来自 case 数据字典或原论文，不得臆造。
@@ -55,7 +79,10 @@ description: >
 8. **交付绘图脚本 + 图注 + 数据**，而不是一句"建议用柱状图"。脚本必须能被重跑。
 9. **不编造数据、软件状态或分数。** 缺少依赖/文件/权限时如实说明并降级处理。
 
-## 三、执行流程（按顺序，每步都保留证据）
+## 四、执行流程（按顺序，每步都保留证据）
+
+> 若用第二节的自动入口，以下步骤已由 `pipeline.py` 完成；此节是它背后的规则，也是
+> 手动补强/复核时的依据。
 
 ### 0. 读案例
 - 读 `/input/case.json` 与 `/input/task.md`，提取：`case_id`、`output_contract` 要求
@@ -70,6 +97,9 @@ description: >
 - 用 `vizkit.audit_dataframe(df)` 得到：行/列数、缺失计数与比例、重复行、每列基数、
   数值列的 min/max/mean/median/std 与 IQR 异常值。
 - 用 `vizkit.detect_column_kinds(df)` 判型（continuous / categorical / datetime / id）。
+- 用 `vizkit.match_known_columns(df)` 把列名/单位与内置的 Concrete/Iris/Wine 参考
+  字典核对（**只核对名称与单位，所有数值仍从实际文件重算**；不匹配时用文件自身的
+  列名）。
 - 把结果写入 `/app/output/data_quality.json` 与 result 的 `data_quality`。
 
 ### 3. 清洗（显式规则 + 记录）
@@ -141,7 +171,7 @@ description: >
 - `result.json` 的 `output_contract` 字段：把输入 case 的 `output_contract` 字段
   **原样拷入**，并逐项标注 fulfilled / partial / missing。
 
-## 四、result.json 结构
+## 五、result.json 结构
 
 以 `/skills/weekly-skill/templates/result_template.json` 为模板，字段：
 
@@ -157,7 +187,7 @@ description: >
 - `change_records[]`：运行间变更与原因。
 - `output_contract`：输入契约字段原样 + 完成状态标注。
 
-## 五、异常与降级处理
+## 六、异常与降级处理
 
 | 情况 | 处置 |
 |-|-|
@@ -172,16 +202,16 @@ description: >
 | 查询失败（SQL） | 记录 SQL、错误与尝试，不静默跳过 |
 | 无法解释的结果 | 明确标注，不编造解释 |
 
-## 六、最小调用与代码配方
+## 七、最小调用与代码配方
 
-完整流程见 `/skills/weekly-skill/examples/example_usage.md`。骨架入口：
+完整流程见 `examples/example_usage.md`。首选入口：
 
 ```bash
 python3 /app/work/pipeline.py --case /input/case.json --task /input/task.md \
-    --data /input/<datafile> --out /app/output
+    --out /app/output
 ```
 
-常用配方（均从 `vizkit` 导入，先 `sys.path.insert(0, "/skills/weekly-skill/scripts")`）：
+常用配方（均从 `vizkit` 导入，先 `sys.path.insert(0, "<脚本目录>")`）：
 
 - 比较两组/多组：`vizkit.group_comparison(groups, labels)` +
   `vizkit.box_violin(groups, labels, value_name=…, group_name=…)`。
@@ -195,7 +225,7 @@ python3 /app/work/pipeline.py --case /input/case.json --task /input/task.md \
 - 组结果：`vizkit.assemble_result(case_id, figures=…, statistics=…, …)` 后
   `vizkit.write_result_json(payload, "/app/output/result.json")`。
 
-## 七、交付前自查清单
+## 八、交付前自查清单
 
 1. 图上每个视觉元素都能在源数据中找到对应数值。
 2. 坐标轴有标目与单位；柱/条形图基线未截断；对数轴已标注。
