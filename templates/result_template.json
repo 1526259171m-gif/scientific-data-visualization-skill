@@ -1,0 +1,41 @@
+{
+  "case_id": "REQUIRED: copy from /input/case.json (case_id or caseId)",
+  "status": "completed | partial | failed",
+  "figures": [
+    {
+      "label": "Figure 1",
+      "path": "/app/output/figure_1",
+      "title": "One-line title of what is plotted",
+      "caption": "Standalone caption: what is plotted, n, units, error-bar meaning (SD/SE/95% CI), statistical test and p-value, source.",
+      "export": {
+        "paths": ["/app/output/figure_1.pdf", "/app/output/figure_1.png"],
+        "size_inches": [3.5, 3.5],
+        "width_mm": 89.0,
+        "dpi": 300
+      },
+      "note": "optional: any caveat or how it was produced"
+    }
+  ],
+  "statistics": {
+    "versions": { "python": "3.x", "pandas": "x", "numpy": "x" },
+    "numeric_summary": { "column_name": { "n": 0, "mean": 0.0, "std": 0.0 } },
+    "group_comparison": {
+      "group_col": "group", "value_col": "value",
+      "labels": [], "n_groups": 2, "groups": [ { "n": 0, "mean": 0.0 } ],
+      "test": "Welch's t-test | Mann-Whitney U | one-way ANOVA | Kruskal-Wallis H",
+      "statistic": 0.0, "p_value": 0.0, "significance": "ns|*|**|***",
+      "assumptions": { "shapiro_p_per_group": [], "levene_p": 0.0, "normal": true, "equal_variance": true }
+    }
+  },
+  "data_quality": {
+    "n_rows": 0, "n_columns": 0, "duplicate_rows": 0,
+    "columns": { "column_name": { "dtype": "float64", "n": 0, "missing": 0, "n_unique": 0 } }
+  },
+  "cleaning_rules": ["Every cleaning action, stated explicitly; nothing silent"],
+  "sources": ["/input/case.json", "/input/task.md", "/input/data.csv"],
+  "uncertainty": ["Any honest caveat: assumptions violated, small n, unresolved anomaly"],
+  "change_records": ["What changed between runs and why"],
+  "output_contract": {
+    "REQUIRED": "Copy the input case's output_contract fields verbatim here and mark each as fulfilled/partial/missing."
+  }
+}
