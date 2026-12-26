@@ -222,6 +222,13 @@ def main(argv=None) -> int:
                 "(figures + captions + statistics + data_quality + scripts + log) "
                 "is provided")
         task_text = read_text(args.task)
+        if not task_text:
+            for key in ("task", "task_text", "instruction", "instructions",
+                        "description", "prompt", "question"):
+                if isinstance(case.get(key), str) and case[key].strip():
+                    task_text = case[key]
+                    result["sources"].append(f"case.json field {key}")
+                    break
         case_text = json.dumps(case, ensure_ascii=False, default=str)
         goals = vizkit.detect_task_goals(task_text + "\n" + case_text)
         if "regression" in goals and "relationship" in goals:
@@ -250,6 +257,12 @@ def main(argv=None) -> int:
                 result["change_records"].append(
                     f"multiple data files found, used {data_path}; "
                     f"others: {uniq[1:4]}")
+        else:
+            if not os.path.exists(data_path):
+                # the case may name a file by basename; try the input dir
+                alt = os.path.join(args.input_dir, os.path.basename(data_path))
+                if os.path.exists(alt):
+                    data_path = alt
         result["sources"].append(data_path)
         log(runlog, f"data={data_path}")
 
